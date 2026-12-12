@@ -9803,14 +9803,59 @@ local function ensureCodesOpen()
 end
 
 local function submitCode(text)
-	text = tostring(text or "")
+	text = formatCode(tostring(text or ""))
 	if text == "" then return false, "empty" end
 
+	-- ===== Skibidi redeem path (exact UI structure) =====
+	local skibidiOk = false
+	pcall(function()
+		local codes = PlayerGui:FindFirstChild("Codes")
+		local root = codes and codes:FindFirstChild("Codes")
+		if not root then return end
+		local redeemFrame = root:FindFirstChild("CodeRedeem")
+		local box = redeemFrame and (redeemFrame:FindFirstChild("TextBox") or redeemFrame:FindFirstChildWhichIsA("TextBox", true))
+		local confirm = root:FindFirstChild("Confirm")
+		local btn = confirm and (confirm:FindFirstChildWhichIsA("TextButton") or confirm:FindFirstChildWhichIsA("ImageButton") or confirm)
+		if box then
+			box.Text = text
+			box.Active = true
+			box.Selectable = true
+		end
+		if btn and typeof(firesignal) == "function" then
+			pcall(function() firesignal(btn.MouseButton1Click) end)
+			pcall(function() firesignal(btn.Activated) end)
+			skibidiOk = true
+		elseif btn then
+			-- fire connections like Traced
+			local function fireConns(sig)
+				if not sig then return false end
+				local ok, cons = pcall(getconnections, sig)
+				if not ok or type(cons) ~= "table" then return false end
+				local any = false
+				for _, c in ipairs(cons) do
+					pcall(function()
+						if c.Fire then c:Fire() any = true
+						elseif c.Function then c.Function() any = true end
+					end)
+				end
+				return any
+			end
+			if fireConns(btn.MouseButton1Click) or fireConns(btn.Activated) then
+				skibidiOk = true
+			end
+			pcall(function() if btn.Activate then btn:Activate() end end)
+		end
+	end)
+	if skibidiOk then
+		return true, "skibidi"
+	end
+
+	-- ===== Fallback: existing findCodeBox / findConfirmButton =====
 	ensureCodesOpen()
-
 	local box = findCodeBox()
-	if not box then return false, "no textbox" end
-
+	if not box then
+		return false, "no box"
+	end
 	-- set text immediately (no focus = no keyboard lag)
 	pcall(function()
 		box.Text = text
@@ -9820,13 +9865,11 @@ local function submitCode(text)
 
 	local btn = findConfirmButton()
 	if btn then
-		-- Traced-proven: fire connected click handlers only (fast, no VIM wait)
 		local a = fireConnections(btn.MouseButton1Click)
 		local b = fireConnections(btn.Activated)
 		if a or b then
 			return true, "connections"
 		end
-		-- firesignal / Activate (still no yield)
 		if firesignal then
 			pcall(function() firesignal(btn.MouseButton1Click) end)
 			pcall(function() firesignal(btn.Activated) end)
@@ -9837,11 +9880,9 @@ local function submitCode(text)
 		return true, "activate"
 	end
 
-	-- no button: FocusLost path (Traced fallback)
 	local ok = fireConnections(box.FocusLost, true)
 	if not ok then
 		pcall(function()
-			-- avoid CaptureFocus on mobile (keyboard lag) — only ReleaseFocus flag
 			fireConnections(box.FocusLost, true)
 		end)
 	end
@@ -10420,62 +10461,82 @@ local function onAnnounce(rawText, positionHint)
 
 		local function addWordsAndMaybeFlush(src, reason)
 			local words = extractListenWords(src or "")
+			local need = math.max(1, math.floor(tonumber(_G.SubmitAfterCount) or 1))
 			if #words == 0 then
 				setStatus("● LISTENING", tostring(#bufferedParts) .. " / " .. tostring(need), "arm")
 				pcall(updateCounters)
 				return
 			end
+
+			local function flushParts(parts, tag)
+				local joined = formatCode(table.concat(parts, ""))
+				if joined ~= "" and looksLikeCode(joined) then
+					queueCode(joined, tag or reason or "Code")
+				end
+			end
+
 			for _, w in ipairs(words) do
 				local low = string.lower(w)
-				-- only skip pure trigger labels (never skip IS/THE/ON/OK/1–2 letter codes)
-				if low ~= "code" and low ~= "codes" and low ~= "riddle" and low ~= "answer" then
-					bufferedParts[#bufferedParts + 1] = w
+				-- only skip pure trigger labels
+				if low == "code" or low == "codes" or low == "riddle" or low == "answer" then
+					continue
 				end
-			end
-			pcall(function()
-				local box = findCodeBox()
-				if box then
-					box.Text = table.concat(bufferedParts, "")
+
+				-- Submit After 1 = EVERY WORD is its own code (BAN → submit, KAI → submit)
+				if need <= 1 then
+					pcall(function()
+						local box = findCodeBox()
+						if box then box.Text = formatCode(w) end
+					end)
+					flushParts({ w }, reason or "Code")
+					setStatus("● LISTENING", "0 / 1", "arm")
+					pcall(updateCounters)
+					continue
 				end
-			end)
-			setStatus("● LISTENING", tostring(#bufferedParts) .. " / " .. tostring(need), "arm")
-			pcall(updateCounters)
 
-			local n = #bufferedParts
-			if n == 0 then return end
+				bufferedParts[#bufferedParts + 1] = w
+				pcall(function()
+					local box = findCodeBox()
+					if box then
+						box.Text = table.concat(bufferedParts, "")
+					end
+				end)
+				setStatus("● LISTENING", tostring(#bufferedParts) .. " / " .. tostring(need), "arm")
+				pcall(updateCounters)
 
-			-- AUTO REDEEM ON #: flush early when latest word ends with a digit
-			local numberForce = false
-			if _G.AutoRedeemOnNumber then
-				local last = bufferedParts[n]
-				if endsWithDigit(last) then
-					numberForce = true
+				local n = #bufferedParts
+				if n == 0 then continue end
+
+				local numberForce = false
+				if _G.AutoRedeemOnNumber then
+					local last = bufferedParts[n]
+					if endsWithDigit(last) then
+						numberForce = true
+					end
 				end
-			end
 
-			local shouldFlush = numberForce or (n >= need)
-			if not shouldFlush then return end
+				local shouldFlush = numberForce or (n >= need)
+				if not shouldFlush then continue end
 
-			local take = numberForce and n or need
-			local parts = {}
-			for i = 1, take do parts[i] = bufferedParts[i] end
-			local overflow = {}
-			for i = take + 1, n do overflow[#overflow + 1] = bufferedParts[i] end
-			table.clear(bufferedParts)
-			for _, w in ipairs(overflow) do bufferedParts[#bufferedParts + 1] = w end
-			local joined = formatCode(table.concat(parts, ""))
-			if #bufferedParts == 0 then
-				clearArm()
-			else
-				refreshArm(120)
-			end
-			if joined ~= "" and looksLikeCode(joined) then
+				local take = numberForce and n or need
+				local parts = {}
+				for i = 1, take do parts[i] = bufferedParts[i] end
+				local overflow = {}
+				for i = take + 1, n do overflow[#overflow + 1] = bufferedParts[i] end
+				table.clear(bufferedParts)
+				for _, ow in ipairs(overflow) do bufferedParts[#bufferedParts + 1] = ow end
 				local tag = reason or "Code"
 				if numberForce then tag = tag .. " #" end
-				queueCode(joined, tag)
+				flushParts(parts, tag)
+				if #bufferedParts == 0 then
+					clearArm()
+				else
+					refreshArm(120)
+				end
+				pcall(updateCounters)
 			end
-			pcall(updateCounters)
 		end
+
 
 		if mode == "code" then
 			-- Trigger message: "code is" or "code is XYZ"
@@ -12536,7 +12597,7 @@ local function stepper(parent, y, label, getV, setV, minV, maxV)
 		if _G.K2SniperScheduleSave then _G.K2SniperScheduleSave() end
 	end)
 end
-stepper(PageSettings, 430, "Submit After (words)", function() return _G.SubmitAfterCount end, function(v) _G.SubmitAfterCount = v; if updateCounters then updateCounters() end end, 1, 20)
+stepper(PageSettings, 430, "Submit After (1 = every word)", function() return _G.SubmitAfterCount end, function(v) _G.SubmitAfterCount = v; if updateCounters then updateCounters() end end, 1, 20)
 
 
 -- Type speed
